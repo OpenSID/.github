@@ -7,9 +7,10 @@ name: Release Modul (Reusable via gh CLI)
 #   uses: OpenSID/.github/.github/workflows/release-modul-action.yml@main
 #
 # Wajib set secret di repo modul: IONCUBE_DOWNLOAD_URL
-# `version` di module.json otomatis dinaikkan sesuai input versi: bila
-# berbeda, workflow meng-commit dan push module.json ke branch pemanggil,
-# lalu tag rilis dibuat dari commit tersebut. Versi tidak pernah diturunkan.
+# `version` di module.json otomatis dinaikkan sesuai input versi, bersama
+# baris pertama "Rilis versi X" di catatan rilis (notes_file): bila berbeda,
+# workflow meng-commit dan push keduanya ke branch pemanggil, lalu tag rilis
+# dibuat dari commit tersebut. Versi tidak pernah diturunkan.
 # Bila tag sudah ada, artefak dibangun dari commit tag (tanpa bump) dan
 # rilis gagal bila module.json di tag tidak sama dengan versinya.
 # Rilis dibuat murni dengan `gh` CLI (tanpa softprops/action-gh-release).
@@ -58,6 +59,16 @@ on:
         type: string
       target_commitish:
         description: 'Commit/branch target tag. Kosongkan = SHA pemanggil.'
+        required: false
+        default: ''
+        type: string
+      extra_encoder_args:
+        description: 'Argumen tambahan IonCube Encoder (spasi), misal --allow-reflection-all untuk modul yang membaca atribut PHP lewat reflection'
+        required: false
+        default: ''
+        type: string
+      verify_encoded_dirs:
+        description: 'Direktori (spasi) yang seluruh berkas PHP-nya wajib ter-encode di ZIP, misal "src routes config". Kosong = tidak diperiksa'
         required: false
         default: ''
         type: string
@@ -112,6 +123,17 @@ jobs:
             echo "- **Prerelease:** ${{ inputs.prerelease }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Gagal sebelum versi dinaikkan dan di-push: tanpa secret, rilis pasti
+      # gagal setelah commit versi sudah masuk branch.
+      - name: Pastikan secret IONCUBE_DOWNLOAD_URL tersedia
+        env:
+          IONCUBE_DOWNLOAD_URL: ${{ secrets.IONCUBE_DOWNLOAD_URL }}
+        run: |
+          if [ -z "$IONCUBE_DOWNLOAD_URL" ]; then
+            echo "::error title=Secret IONCUBE_DOWNLOAD_URL belum diset::Tambahkan secret IONCUBE_DOWNLOAD_URL di Settings → Secrets and variables → Actions repo modul."
+            exit 1
+          fi
+
       # ── 2. Checkout source (repo pemanggil) ─────────────────────
       - name: Checkout source
         uses: actions/checkout@v4
@@ -121,20 +143,22 @@ jobs:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
 
-      # ── 2b. Cek tag & sinkronkan versi module.json ──────────────
+      # ── 2b. Cek tag & sinkronkan versi module.json + catatan rilis ─
       #   Dasbor SiapPakai menolak artefak bila `version` di module.json
       #   hasil ekstrak tidak sama persis dengan versi rilis.
       #   - Tag sudah ada: tidak ada bump/push. Build dari commit tag; gagal
       #     bila module.json di tag tidak sama dengan versi rilis.
-      #   - Tag belum ada: bila berbeda, versi ditulis ke module.json,
-      #     di-commit, dan di-push ke branch pemanggil. Tag rilis lalu dibuat
-      #     dari commit tersebut agar repo, tag, dan artefak selalu sama.
+      #   - Tag belum ada: bila berbeda, versi ditulis ke module.json dan ke
+      #     baris pertama "Rilis versi X" di catatan rilis, di-commit, dan
+      #     di-push ke branch pemanggil. Tag rilis lalu dibuat dari commit
+      #     tersebut agar repo, tag, artefak, dan body rilis selalu sama.
       - name: Cek tag & sinkronkan versi module.json
         id: bump
         env:
           TAG: ${{ steps.version.outputs.tag }}
           REF_TYPE: ${{ github.ref_type }}
           BRANCH: ${{ github.ref_name }}
+          NOTES_FILE: ${{ inputs.notes_file }}
         run: |
           set -e
           EXPECTED="${TAG#v}"
@@ -179,55 +203,72 @@ jobs:
             exit 1
           fi
 
-          if [ "$CURRENT" = "$EXPECTED" ]; then
-            echo "tag_exists=$TAG_EXISTS" >> "$GITHUB_OUTPUT"
+          if [ "$TAG_EXISTS" = "true" ]; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
             echo "bumped=false" >> "$GITHUB_OUTPUT"
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-            if [ "$TAG_EXISTS" = "true" ]; then
-              echo "- **Tag sudah ada:** artefak dibangun ulang dari \`$(git rev-parse --short HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            echo "✅ module.json sudah versi $EXPECTED, tidak perlu diubah"
+            echo "- **Tag sudah ada:** artefak dibangun ulang dari \`$(git rev-parse --short HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "✅ module.json di tag sudah versi $EXPECTED"
             exit 0
           fi
 
-          # Jangan turunkan versi: bila module.json sudah lebih baru dari versi
-          # rilis (mis. hotfix versi lama dijalankan dari master), gagalkan.
-          if echo "$CURRENT" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
-            && [ "$(printf '%s\n%s\n' "$CURRENT" "$EXPECTED" | sort -V | tail -n1)" = "$CURRENT" ]; then
-            echo "::error file=module.json::Versi rilis ($EXPECTED) lebih lama dari versi module.json ($CURRENT) di $BRANCH. Versi tidak diturunkan. Gunakan versi rilis lebih baru dari $CURRENT, atau untuk hotfix versi lama jalankan dari branch yang module.json-nya masih versi lama."
-            {
-              echo "### ❌ Versi rilis lebih lama dari module.json"
-              echo "- **module.json:** \`$CURRENT\`"
-              echo "- **Rilis:** \`$EXPECTED\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+          if [ "$CURRENT" != "$EXPECTED" ]; then
+            # Jangan turunkan versi: bila module.json sudah lebih baru dari versi
+            # rilis (mis. hotfix versi lama dijalankan dari master), gagalkan.
+            if echo "$CURRENT" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              && [ "$(printf '%s\n%s\n' "$CURRENT" "$EXPECTED" | sort -V | tail -n1)" = "$CURRENT" ]; then
+              echo "::error file=module.json::Versi rilis ($EXPECTED) lebih lama dari versi module.json ($CURRENT) di $BRANCH. Versi tidak diturunkan. Gunakan versi rilis lebih baru dari $CURRENT, atau untuk hotfix versi lama jalankan dari branch yang module.json-nya masih versi lama."
+              {
+                echo "### ❌ Versi rilis lebih lama dari module.json"
+                echo "- **module.json:** \`$CURRENT\`"
+                echo "- **Rilis:** \`$EXPECTED\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+
+            # Ganti hanya baris "version" agar format file lain tetap utuh.
+            cp "$MODULE_JSON" /tmp/module.json.orig
+            CURRENT_RE=$(printf '%s' "$CURRENT" | sed 's/[][\.*^$/]/\\&/g')
+            sed -i -E "s/^([[:space:]]*\"version\"[[:space:]]*:[[:space:]]*)\"${CURRENT_RE}\"/\1\"${EXPECTED}\"/" "$MODULE_JSON"
+
+            # Pastikan hanya field version yang berubah; bila tidak, tulis ulang dengan jq.
+            if [ "$(jq -r '.version' "$MODULE_JSON")" != "$EXPECTED" ] \
+              || [ "$(jq -S 'del(.version)' /tmp/module.json.orig)" != "$(jq -S 'del(.version)' "$MODULE_JSON")" ]; then
+              echo "ℹ️ Penggantian per baris gagal, tulis ulang module.json dengan jq."
+              jq --indent 4 --arg v "$EXPECTED" '.version = $v' /tmp/module.json.orig > "$MODULE_JSON"
+            fi
+          fi
+
+          # Baris pertama "Rilis versi X" di catatan rilis menjadi judul body
+          # rilis, jadi ikut disamakan. Catatan rilis tanpa baris itu dibiarkan.
+          if [ -f "$NOTES_FILE" ]; then
+            sed -i -E "0,/^Rilis versi [0-9]+(\.[0-9]+)*/s//Rilis versi ${EXPECTED}/" "$NOTES_FILE"
+            grep -qE "^Rilis versi ${EXPECTED//./\\.}([^0-9.]|$)" "$NOTES_FILE" \
+              || echo "::warning file=$NOTES_FILE::$NOTES_FILE tidak memuat baris 'Rilis versi X ...'; versi di catatan rilis tidak disesuaikan."
+          fi
+
+          if git diff --quiet; then
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+            echo "bumped=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "✅ module.json dan catatan rilis sudah versi $EXPECTED, tidak perlu diubah"
+            exit 0
           fi
 
           if [ "$REF_TYPE" != "branch" ]; then
-            echo "::error file=module.json::Versi module.json ($CURRENT) berbeda dengan rilis ($EXPECTED), tetapi workflow tidak dijalankan dari branch ($REF_TYPE $BRANCH) sehingga perubahan tidak bisa di-push. Jalankan dari branch, atau naikkan versi manual."
+            echo "::error file=module.json::Versi module.json ($CURRENT) atau catatan rilis berbeda dengan rilis ($EXPECTED), tetapi workflow tidak dijalankan dari branch ($REF_TYPE $BRANCH) sehingga perubahan tidak bisa di-push. Jalankan dari branch, atau naikkan versi manual."
             exit 1
-          fi
-
-          # Ganti hanya baris "version" agar format file lain tetap utuh.
-          cp "$MODULE_JSON" /tmp/module.json.orig
-          CURRENT_RE=$(printf '%s' "$CURRENT" | sed 's/[][\.*^$/]/\\&/g')
-          sed -i -E "s/^([[:space:]]*\"version\"[[:space:]]*:[[:space:]]*)\"${CURRENT_RE}\"/\1\"${EXPECTED}\"/" "$MODULE_JSON"
-
-          # Pastikan hanya field version yang berubah; bila tidak, tulis ulang dengan jq.
-          if [ "$(jq -r '.version' "$MODULE_JSON")" != "$EXPECTED" ] \
-            || [ "$(jq -S 'del(.version)' /tmp/module.json.orig)" != "$(jq -S 'del(.version)' "$MODULE_JSON")" ]; then
-            echo "ℹ️ Penggantian per baris gagal, tulis ulang module.json dengan jq."
-            jq --indent 4 --arg v "$EXPECTED" '.version = $v' /tmp/module.json.orig > "$MODULE_JSON"
           fi
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$MODULE_JSON"
+          git add -- "$MODULE_JSON"
+          [ -f "$NOTES_FILE" ] && git add -- "$NOTES_FILE"
           git commit -m "chore(rilis): naikkan versi module.json ke $EXPECTED"
           git --no-pager show --stat HEAD
 
           if ! git push origin "HEAD:refs/heads/$BRANCH"; then
-            echo "::error::Gagal push perubahan module.json ke branch $BRANCH. Kemungkinan branch sudah maju (ada commit baru atau ini re-run) atau branch dilindungi. Jalankan workflow rilis baru dari ujung branch terbaru."
+            echo "::error::Gagal push perubahan versi ke branch $BRANCH. Kemungkinan branch sudah maju (ada commit baru atau ini re-run) atau branch dilindungi. Jalankan workflow rilis baru dari ujung branch terbaru."
             exit 1
           fi
 
@@ -235,7 +276,7 @@ jobs:
           echo "bumped=true" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "- **module.json:** \`$CURRENT\` → \`$EXPECTED\` (commit \`$(git rev-parse --short HEAD)\` di \`$BRANCH\`)" >> "$GITHUB_STEP_SUMMARY"
-          echo "✅ module.json dinaikkan dari $CURRENT ke $EXPECTED dan di-push ke $BRANCH"
+          echo "✅ Versi $EXPECTED (module.json semula $CURRENT) di-commit dan di-push ke $BRANCH"
 
       # ── 3. Export clean source ──────────────────────────────────
       - name: Export clean source
@@ -283,10 +324,6 @@ jobs:
       - name: Setup IonCube Encoder
         run: |
           set -e
-          if [ -z "${{ secrets.IONCUBE_DOWNLOAD_URL }}" ]; then
-            echo "❌ Secret IONCUBE_DOWNLOAD_URL belum diset di repo modul."
-            exit 1
-          fi
           curl -fsSL "${{ secrets.IONCUBE_DOWNLOAD_URL }}" -o ioncube.tar.gz
           tar -xzf ioncube.tar.gz
           ENCODER_DIR=$(find . -maxdepth 1 -type d -name "ioncube*" | head -1)
@@ -316,12 +353,13 @@ jobs:
             source -o encoded \
             --create-target \
             --no-doc-comments \
+            ${{ inputs.extra_encoder_args }} \
             $IGNORE_ARGS \
             --optimize more --license-check auto"
 
       # ── 7. Deaktivasi lisensi (selalu dijalankan) ───────────────
       - name: Deaktivasi lisensi
-        if: always()
+        if: always() && env.ENCODER != ''
         run: ${{ env.ENCODER }} --deactivate
 
       # ── 8. Verifikasi encoding ──────────────────────────────────
@@ -348,6 +386,28 @@ jobs:
           done
           echo "${{ steps.version.outputs.tag }}" > output/VERSION
           echo "✅ Output dirakit"
+
+      # ── 9b. Pastikan kode ter-encode ────────────────────────────
+      #   encode_dirs yang salah ketik atau folder baru yang lupa didaftarkan
+      #   membuat PHP polos ikut terkemas tanpa galat. Berkas hasil IonCube
+      #   memuat penanda "ionCube" di kepalanya.
+      - name: Pastikan kode ter-encode
+        if: inputs.verify_encoded_dirs != ''
+        env:
+          DIRS: ${{ inputs.verify_encoded_dirs }}
+        run: |
+          set -e
+          for dir in $DIRS; do
+            [ -d "output/$dir" ] || { echo "::error::Direktori $dir (verify_encoded_dirs) tidak ada di output."; exit 1; }
+          done
+          # shellcheck disable=SC2086
+          POLOS="$(for dir in $DIRS; do grep -rL --include='*.php' 'ionCube' "output/$dir" || true; done)"
+          if [ -n "$POLOS" ]; then
+            echo "::error::Ada PHP polos di direktori yang wajib ter-encode. Tambahkan foldernya ke encode_dirs."
+            echo "$POLOS"
+            exit 1
+          fi
+          echo "✅ Seluruh PHP di $DIRS ter-encode"
 
       # ── 10. Buat ZIP ────────────────────────────────────────────
       #   Hanya ioncube-encrypted.zip yang dirilis — clean-source.zip tidak
